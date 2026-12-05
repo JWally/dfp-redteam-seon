@@ -1,6 +1,6 @@
 # SEON v6 — Client-Minted Device Fingerprints, Sealed With a Custom Cipher
 
-SEON's `agent.umd.js` (335 KB, v6.12.4) builds its entire device-fingerprint session **in the page, with zero network calls** — and the pre-encryption payload is a plain, readable **9,713-byte JSON tree** sitting right at the `JSON.stringify` boundary. Hook that one function and you own every signal before the custom cipher ever runs. The sharpest surprise: the wire session (`W;6.12.4;<salt>;<ciphertext>`) is sealed with a **homegrown non-WebCrypto cipher**, and rewriting the plaintext produces a *different, internally-valid* session with no client-side integrity complaint.
+SEON's `agent.umd.js` (335 KB, v6.12.4) builds its entire device-fingerprint session **in the page, with zero network calls** — and the pre-encryption payload is a plain, readable **9,713-byte JSON tree** sitting right at the `JSON.stringify` boundary. Hook that one function and you own every signal before the custom cipher ever runs. The sharpest surprise: the wire session (`W;6.12.4;<salt>;<ciphertext>`) is sealed with a **homegrown non-WebCrypto cipher**, and rewriting the plaintext produces a *different, internally-valid* session with no payload MAC — even though the SDK ships its own anti-hook native-integrity layer that tries (and fails) to catch you.
 
 ---
 
@@ -40,9 +40,11 @@ Three chokepoints, all in-page:
 
 - **`JSON.stringify` hook (the money shot).** The SDK builds the fingerprint as a JSON record tree `{"f":{...}}` and stringifies it *before* sealing. Hooking `JSON.stringify` captured the complete **9,713-byte, ~70-record** plaintext tree — canvas/webgl/audio hashes, WebRTC IPs, timezone, screen, connection, UA/languages/cores, CSS media, permissions, per-record status codes, and error strings.
 - **`_0x20ba` decoder patch.** The bundle uses `_0x`-style base64+URI string obfuscation. Injecting a log into the in-flight decoder dumped **2,857 plaintext strings** — the full signal surface, endpoints, blocklists, and field names.
-- **Tamper differential.** Patching `JSON.stringify` to rewrite tree fields before the SDK's own sealing ran produced three distinct sessions (tz/canvas rewrite, `webdriver` flip) — all internally valid, no client-side MAC or integrity catch.
+- **Tamper differential.** Patching `JSON.stringify` to rewrite tree fields before the SDK's own sealing ran produced three distinct sessions (tz/canvas rewrite, `webdriver` flip) — all internally valid, no payload MAC or integrity catch.
 
 We also hooked `btoa`/`atob` (ciphertext + salt boundary), `crypto.getRandomValues`, `TextEncoder`, and `fetch` (fulfilled locally). The custom cipher itself was **not inverted** — we didn't need to, because the `JSON.stringify` chokepoint exposes the complete plaintext before encryption. The session confidentiality wasn't the target; the trust model was.
+
+**The anti-hook layer we walked straight through.** The bundle *does* ship native-integrity checks — `[native code]`, `at Function.toString`, `at Object.apply`, `getOwnPropertyDescriptor(s)`, `getPrototypeOf` — i.e. it verifies `Function.prototype.toString` output and inspects stack frames for wrapped natives. It just never MACs the fingerprint tree, so a clean `JSON.stringify` wrapper that leaves `Function.prototype.toString` intact sails past it. The integrity layer guards the *SDK's own functions*, not the *payload*.
 
 ---
 
@@ -57,12 +59,12 @@ The record tree is lettered, and the values below are from this headless run:
 | `f.5` | permissions | full permission list + granted/denied |
 | `f.6` | WebGL renderer | `ANGLE (Google, Vulkan 1.3.0 (SwiftShader…))` |
 | `f.8` | webdriver | `false` |
-| `f.9` | devtools-open | `true` (probe) |
+| `f.9` | devtools-open | `true` (CDP stack-frame probe) |
 | `f.13` | canvas hash | `93b5d4a255d9a775736e677572c5b1ac` |
 | `f.30` | incognito flag | `false` |
 | `f.34` | pointer coords | `{x:-0.5,y:-0.5}` |
 | `f.43` | network info | `{rtt:0,effectiveType:"4g",downlink:9.9,saveData:false}` |
-| `f.46` | AI APIs | `{languageDetector:"absent",summarizer:"absent"}` |
+| `f.46` | AI APIs | `{languageDetector:"absent",summarizer:"absent",ModelContext:"absent"}` |
 | `f.49` | gzip blob | `H4sIAAAA…` (compressed signal blob) |
 | `f.b` | UA | `Mozilla/5.0 … HeadlessChrome/148…` (×4 realms) |
 | `f.c/d` | language(s) | `en-US` / `["en-US"]` |
@@ -81,17 +83,24 @@ The record tree is lettered, and the values below are from this headless run:
 | `l` (outer) | large blob | encoded (behavioral/network) |
 | `n` | network status | `Error: Network fingerprint is not valid` (local) |
 
-**Fraud-browser detection** is a whole subsystem: a large embedded list of ad-network / affiliate link-pattern selectors (`a[href^="…"]`, `.appguide-wrap`, etc.), native-app/emulator identifiers (iOS app bundles, `com.*` packages), and webdriver probes (`__webdriver_script_fn`, `__driver_evaluate`, `cdpDetected` family).
+**The 4th UA realm is a live `SharedWorker` construction, not a read.** Record `3` carries `"e":"SecurityError: Failed to construct 'SharedWorker': Access to shared workers is denied to origin 'null'."` — SEON actively *builds* a cross-realm worker and records the thrown error. It's backed by a full realm-hopping toolkit in the decoded table: `MessageChannel`/`port1`/`port2`/`postMessage`, `BroadcastChannel`, `ServiceWorker`/`ServiceWorkerContainer`/`ServiceWorkerRegistration`, `MutationObserver`, an offscreen `srcdoc` iframe (`appendChild` + `div` + `-9999px` + `position:absolute`), and a `createObjectURL` + `text/javascript` + `onconnect = function(e){ var port = e.port…` **blob-URL SharedWorker bootstrap**.
+
+**Fraud-browser detection** is a whole subsystem, and it's wider than "affiliate links": a full **EasyList/AdGuard ad-blocker ruleset** (`easyList`, `easyListChina`, `easyListCookie`, `adGuardAnnoyances`, `adBlockFinland`) with honeypot elements (`#adblock-honeypot`, `.adblocker-root`, `.wp_adblock_detect`, `adBlockWarningRemoval`); a **macOS/iOS installed-app catalog** (`1Password.app`, `Bitdefender`, `Brave Browser.app`, `DuckDuckGo.app`, `Endpoint Security for Mac.app`, `ExpressVPN.app`, `Ghostery – Privacy Ad Blocker.app`, `LastPass.app`, `/private/var/mobile/Media/PhotoData/external`); native-app webview bridges (`AlipayJSBridge`, `ToutiaoJSBridge`, `byteWebBridge`, `TelegramWebviewProxy`, `TwitterJSBridge`, `KakaoTalk`, `LIFF`, `snapchat`, `JESR`, `FBNavbar`); a large `com.*` package catalog (`com.openai.chat`, `com.roblox.robloxmobile`, `com.duolingo.DuolingoMobile`, `com.google.ios.youtube`, …); and the full instrumentation/webdriver sweep — `frida`, `xposed`, `callPhantom`/`_phantom`, `callSelenium`/`_selenium`/`_Selenium_IDE_Recorder`, `__webdriver_script_fn`, `__driver_evaluate`, `__webdriver_evaluate`, `__selenium_evaluate`, `__fxdriver_evaluate`, `__driver_unwrapped`, `__webdriver_unwrapped`.
+
+**The sensor/behavioral surface is far wider than pointer coords.** The decoded table carries `DeviceMotionEvent`, `DeviceOrientationEvent`, `Gyroscope`, `PressureObserver`/`PressureRecord` (a rare modern probe), `Clipboard`, `getBattery`, EME/DRM (`requestMediaKeySystemAccess`, legacy `MSMediaKeys`), `MediaCapabilities`, `AudioWorklet`, `OfflineAudioContext`, and **TTS voice enumeration** (`speechSynthesis`/`getVoices`). WebRTC is explicit: `stun:stun.l.google.com:19302`, `iceServers`, `createDataChannel`, `createOffer`, and the `onicecandidate`/`onicegatheringstatechange`/`oniceconnectionstatechange` hooks. There's also a full Performance side-channel (`PerformanceServerTiming`, `PerformanceObserver`, `PerformanceNavigationTiming`, `PerformanceResourceTiming`, `LargestContentfulPaint`, `PerformanceLongAnimationFrameTiming`, `NotRestoredReasonDetails`), UA-CH (`userAgentData`, `isWebKit`/`isTrident`/`isAndroid`), WebGL extension enumeration (`WEBGL_debug_renderer_info`, `getSupportedExtensions`), font metrics (`measureText`/`fontBoundingBoxAscent`), and a dedicated **JS-engine math fingerprint** record: `{"Math.acos(0.123)":1.4474840516030247,"Math.acos(Math.SQRT1_2)":0.7853981633974483,"Math.acosh(Math.PI)":1.811526272460853,…}`.
 
 ---
 
 ## Quirks & Novelties
 
-- **On-device AI API probing (`f.46`).** SEON uniquely checks browser-native AI capabilities (`languageDetector`, `summarizer`) as a *browser-build/feature* fingerprint — not scanning for named AI-agent globals. A clever way to catch a browser that's newer (or weirder) than the UA claims.
-- **Hash-prefixed DNS exfil (`*.seondnsresolve.com`).** The SDK resolves hash-prefixed subdomains under `*.seondnsresolve.com`, using DNS lookup resolution as an out-of-band network/resolver fingerprint channel alongside the offline-minted session string. Sneaky and firewall-friendly.
-- **Affiliate/fraud-browser DOM selector catalog.** Ships a large embedded catalog of ad-network/affiliate DOM selectors and mobile package IDs *right inside the web agent* — the client carries the blocklist, not the server.
+- **WebMCP / browser-native AI-agent probing (`f.46`).** SEON doesn't just check `languageDetector`/`summarizer` — the decoded table also carries **`ModelContext`** (the browser-native **WebMCP** surface) and `outputLanguage`, alongside `duckduckgo`/`brave`. It's fingerprinting whether the browser exposes AI-agent tooling, not just on-device summarizers. A materially bigger AI-agent tell than a summarizer check.
+- **Cross-realm construction trap.** The 4th UA record is a live `SharedWorker` construction that throws `SecurityError: … denied to origin 'null'`, backed by the `MessageChannel`/`BroadcastChannel`/`ServiceWorker`/`MutationObserver`/`srcdoc`-iframe/`createObjectURL` blob-worker toolkit above. SEON doesn't just read realms — it *builds* them and records the failure.
+- **Anti-hook native-integrity layer.** `[native code]`, `at Function.toString`, `at Object.apply`, `getOwnPropertyDescriptor(s)`, `getPrototypeOf` — SEON verifies `Function.prototype.toString` output and inspects stack frames for wrapped natives. The *payload* has no MAC, but the *SDK* does try to detect hooks. (A clean `JSON.stringify` wrapper that leaves `toString` intact still walks through.)
+- **CDP stack-frame devtools detection (`f.9`).** The devtools-open flag is backed by DevTools-protocol frame signatures — `callFunctionOn@`, `evaluate@` — plus autofill pseudo-class probing (`:autofill`, `:-webkit-autofill`) and keyboard-event names (`Tab`/`ArrowUp`/`ArrowDown`/`ArrowLeft`). It's protocol-frame inspection, not just a timing heuristic.
+- **Configurable DNS exfil channel.** The SDK resolves hash-prefixed subdomains under `*.seondnsresolve.com` as an out-of-band resolver fingerprint — but the host is an **init option** (`dnsResolverDomain`), alongside `networkTimeoutMs`/`fieldTimeoutMs`/`maxLength`/`region`/`windowLocation`. `seondnsresolve.com` is the default, not the only target. Sneaky and firewall-friendly.
+- **Installed-app + ad-blocker fingerprint.** A macOS/iOS app catalog (VPN, password managers, privacy browsers, EDR, `com.openai.chat`) plus a full EasyList/AdGuard ruleset with honeypot elements — SEON fingerprints security tooling and ad-blockers, not just affiliate links. The client carries the blocklist, not the server.
 - **Custom cipher, no WebCrypto.** A homegrown `W;ver;salt;cipher` scheme with a single `getRandomValues` salt call — deliberately avoiding `crypto.subtle`/AES-GCM. The 16 B salt stops verbatim replay but not live re-sealing.
-- **Gzipped sub-blob (`f.49`).** A `H4sI…` gzip stream embedded inside the JSON tree — a compressed signal blob nested in the plaintext.
+- **Gzipped sub-blob (`f.49`).** A `H4sI…` gzip stream embedded inside the JSON tree, produced by a `CompressionStream`-style pipeline (`pipeThrough`/`arrayBuffer`/`TextEncoder`) — a compressed signal blob nested in the plaintext.
 
 ---
 
@@ -100,13 +109,14 @@ The record tree is lettered, and the values below are from this headless run:
 **Copy:**
 - Server-side Fraud API fusion — device telemetry paired with IP/email/phone/velocity/graph rules, kept strictly server-side.
 - Explicit rule-explainability (`applied_rules`) surfaced to fraud-ops, not to the client.
-- DNS side-channel adds resolver/network metadata the page can't easily fake.
+- DNS side-channel adds resolver/network metadata the page can't easily fake — and it's configurable per deployment.
+- Genuinely deep anti-detect surface: cross-realm construction, CDP-frame devtools detection, native-integrity anti-hook checks, installed-app + ad-blocker + webview-bridge catalogs, and a WebMCP AI-agent probe.
 
 **Avoid:**
 - Purely client-minted, zero-network session tokens. Any script that can hook `JSON.stringify` can launder every signal or mint unlimited fresh device IDs before the custom cipher ever runs.
-- No client-side MAC/integrity over the plaintext tree — the seal authenticates nothing the client didn't already control.
+- No MAC/integrity over the *payload* tree — the seal authenticates nothing the client didn't already control. The anti-hook layer guards the SDK's own functions, not the fingerprint, so a clean wrapper defeats it.
 
-**Takeaway:** the client is a *carrier*, not a *proof*. SEON's real boundary is the Fraud API's server-side scoring (TLS/JA3/IP correlation, behavioral, device-history). Everything before that is attacker-controlled.
+**Takeaway:** the client is a *carrier*, not a *proof*. SEON's real boundary is the Fraud API's server-side scoring (TLS/JA3/IP correlation, behavioral, device-history). Everything before that is attacker-controlled — and the SDK's own integrity checks are aimed at protecting its functions, not the data it ships.
 
 ---
 
